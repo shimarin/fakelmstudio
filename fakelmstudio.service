@@ -1,0 +1,52 @@
+# fakelmstudio.service — LM Studio discovery-spoofing proxy for OpenCode
+#
+# Install:   make install        (copies this file to ~/.config/systemd/user/)
+# Enable:    systemctl --user enable --now fakelmstudio
+#
+# Customize: edit the ExecStart line below, then run:
+#              systemctl --user daemon-reload
+#              systemctl --user restart fakelmstudio
+#
+# Options (full list: fakelmstudio --help):
+#
+#   --host HOST           Listen address (default: 127.0.0.1).
+#                         IPv6 is accepted: "::1", or "::" for dual-stack
+#                         (IPv4 + IPv6 on one socket).
+#   --port PORT           Listen port (default: 1234 — LM Studio's default
+#                         port, which OpenCode probes automatically).
+#   --backend URL         Backend inference server URL (default:
+#                         http://127.0.0.1:9931 — llama.cpp's default port).
+#                         Unix domain sockets are also accepted:
+#                         unix:///path/to/socket
+#   --image-backend URL   Image-generation backend URL (default: disabled).
+#                         When set, /v1/images/* requests are relayed to this
+#                         backend instead of the LLM backend. Example:
+#                         http://127.0.0.1:12345 (stable-diffusion.cpp
+#                         sd-server). sd-server defaults to port 1234, which
+#                         conflicts with this proxy's default port on the same
+#                         host; change the port on the sd-server side.
+#                         The backend must speak the OpenAI Images
+#                         API (POST /v1/images/generations).
+#                         Unix domain sockets are also accepted:
+#                         unix:///path/to/socket
+#   --model-id ID         Model ID shown to OpenCode (default: current,
+#                         referenced as lmstudio/current).
+#   --display-name NAME   Display name (default: the backend's model ID).
+#   --meta-ttl SECONDS    Backend metadata cache TTL (default: 10).
+#
+# Examples:
+#   llama-server on its default port:
+#     ExecStart=%h/.local/bin/fakelmstudio
+#   Other engine and sd-server on port 12345:
+#     ExecStart=%h/.local/bin/fakelmstudio --backend http://127.0.0.1:8000 --image-backend http://127.0.0.1:12345
+
+[Unit]
+Description=fakelmstudio — LM Studio discovery proxy for OpenCode
+
+[Service]
+ExecStart=%h/.local/bin/fakelmstudio
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
