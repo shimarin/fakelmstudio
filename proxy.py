@@ -5,6 +5,7 @@ OpenCode には固定ポート (既定 1234) + 固定モデルID (`current`) で
 実体は裏のローカル推論エンジン (radiance / llama-server / Strata / Saber 等) へ中継する。
 
 - `GET  /api/v1/models`       LM Studio ディスカバリ (合成レスポンス)
+- `GET  /v1/models`           OpenAI 形式モデル一覧 + OpenRouter 形式メタデータ付加
 - `POST /v1/chat/completions` OpenAI 形式中継 (model フィールド書き換え + SSE ストリーミング)
 - `*    /v1/images/{action}`  画像生成中継 (--image-backend 指定時のみ。sd-server 等へ)
 - `GET  /health`              プロキシ/バックエンド状態 (デバッグ用)
@@ -46,6 +47,12 @@ IMAGE_BACKEND_SOCKET: str | None = None
 MODEL_ID = "current"
 DISPLAY_NAME = ""
 META_TTL = 10.0
+
+# /v1/models の各モデルに付加する OpenRouter 形式の単価 (百万トークン辺り)。
+# ローカル推論は無料なので 0。LibreChat の processModelData はこの形式
+# (pricing + context_length) しか読まないため、これ付加で tokenConfig を
+# 自動構築させられる (詳細は handle_v1_models の docstring)。
+OPENROUTER_PRICING = {"prompt": "0", "completion": "0"}
 
 # 中継しないホップバイホップヘッダ (content-length はストリーム時に aiohttp が再設定)
 HOP_BY_HOP = frozenset(
@@ -182,6 +189,80 @@ async def handle_models(request: web.Request) -> web.Response:
             ]
         }
     )
+
+
+async def handle_v1_models(request: web.Request) -> web.Response:
+    """GET /v1/models: バックエンドを透過中継しつつ、各モデルに OpenRouter 形式の
+    pricing / context_length を付加する。
+
+    LibreChat の fetchModels は /v1/models のレスポンスを OpenRouter 形式
+    (data[].id + data[].pricing.{prompt,completion} + data[].context_length) で
+    検証し (packages/api/src/utils/tokens.ts の inputSchema)、通れば
+    processModelData が tokenConfig (モデル別文脈長・単価) を自動構築する。
+    radiance 等は max_model_len しか返さず pricing が無いため、このままでは
+    LibreChat が文脈長を自動決定できず、内蔵テーブルのモデル名部分一致
+    (例: 'qwen' → 32000) に落ちる。ここで max_model_len を context_length へ
+    写し、pricing=0 (ローカル推論は無料) を付加することで LibreChat 側の
+    tokenConfig 手書き (librechat.yaml) を不要にする。
+
+    付加は後方互換: 既存フィールド (id / max_model_len / capabilities 等) は
+    保持し未知のフィールドを足すだけなので、OpenCode 等の他クライアントは
+    影響を受けない (未知フィールドは無視される)。OpenCode のディスカバリは
+    別の /api/v1/models (handle_models) を使うため無関係。
+
+    バックエンド障害時は透過中継 (catch-all) と同じ 502 を返す。
+    """
+    session = request.app["session"]
+    meta = await request.app["meta"].get(session)
+    fallback_context = meta.get("context")
+
+    timeout = ClientTimeout(total=5, connect=3)
+    try:
+        async with session.get(
+            f"{BACKEND}/v1/models", timeout=timeout, allow_redirects=False
+        ) as resp:
+            body = await resp.read()
+            status = resp.status
+    except Exception as e:
+        return web.json_response(
+            {
+                "error": {
+                    "message": f"fakelmstudio: backend unreachable ({BACKEND}): {e}",
+                    "type": "proxy_error",
+                    "param": None,
+                    "code": None,
+                }
+            },
+            status=502,
+        )
+
+    if status != 200:
+        # 非 200 はそのまま中継 (エラー構造を壊さない)
+        return web.Response(status=status, body=body, content_type="application/json")
+
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return web.Response(status=status, body=body, content_type="application/json")
+
+    if isinstance(data, dict) and isinstance(data.get("data"), list):
+        for m in data["data"]:
+            if not isinstance(m, dict):
+                continue
+            # context_length: モデル自身の max_model_len / context_length を優先し、
+            # 無ければ検出済みメタデータ (data[0 由来) にフォールバック
+            ctx = m.get("max_model_len")
+            if not (isinstance(ctx, int) and ctx > 0):
+                ctx = m.get("context_length")
+            if not (isinstance(ctx, int) and ctx > 0):
+                ctx = fallback_context
+            if isinstance(ctx, int) and ctx > 0:
+                m["context_length"] = ctx
+            # pricing: 未設定なら 0 (ローカル推論は無料)
+            if not isinstance(m.get("pricing"), dict):
+                m["pricing"] = dict(OPENROUTER_PRICING)
+
+    return web.json_response(data)
 
 
 async def handle_chat(request: web.Request) -> web.Response:
@@ -476,6 +557,7 @@ def main():
     app.on_cleanup.append(on_cleanup)
     # 個別ルートは catch-all より先に登録すること (aiohttp は登録順にマッチ)
     app.router.add_get("/api/v1/models", handle_models)
+    app.router.add_get("/v1/models", handle_v1_models)
     app.router.add_post("/v1/chat/completions", handle_chat)
     app.router.add_get("/health", handle_health)
     if IMAGE_BACKEND:
