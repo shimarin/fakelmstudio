@@ -75,7 +75,9 @@ def parse_backend(backend: str) -> tuple[str, str | None]:
     """バックエンドURLをパースし、(base_url, socket_path) のタプルを返す。
 
     - `unix:///path/to/socket` 形式の場合: socket_path はソケットパス、
-      base_url は `http://unix` (プレースホルダホスト)。
+      base_url は `http://localhost` (プレースホルダホスト。中継時の
+      Host ヘッダーになる。sd-server の origin チェックが localhost 以外を
+      拒否するため localhost を使う。UnixConnector はホストを無視する)。
     - それ以外 (http://...): socket_path は None、base_url はそのまま。
 
     コネクタの作成はイベントループ内 (on_startup) で行う。
@@ -84,7 +86,10 @@ def parse_backend(backend: str) -> tuple[str, str | None]:
         socket_path = backend[len("unix://") :]
         if not socket_path:
             raise ValueError(f"invalid unix socket path: {backend!r}")
-        return "http://unix", socket_path
+        # Host header for the relayed request: sd-server's origin check
+        # rejects non-localhost Host values, so use "localhost" as the
+        # placeholder authority (the UnixConnector ignores it anyway).
+        return "http://localhost", socket_path
     return backend.rstrip("/"), None
 
 
